@@ -1,4 +1,5 @@
 import os
+import logging
 from fastapi import FastAPI,Request, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from db.routes import router as orders_router 
@@ -10,7 +11,7 @@ from payment.mpesa import format_phone
 from payment.mpesa import STKPushRequest
 from payment.mpesa import STKQueryRequest
 from payment.mpesa import BASE_URL
-from db.services import update_order_status
+from db.services import create_dialogflow_order, get_order_by_id, update_order_status
 import httpx
 
 
@@ -32,6 +33,8 @@ BASE_URL = (
 
 app = FastAPI()
 app.include_router(orders_router)
+logger = logging.getLogger(__name__)
+dialogflow_orders: dict[str, dict] = {}
 
 app.add_middleware(
     CORSMiddleware,
@@ -46,129 +49,177 @@ async def read_root():
     return {"message": "Hello World"}
 
 
-@app.post("/webhook")
-async def web_hook(req:Request):
-    payload= await req.json()
+@app.post("/")
+async def web_hook(req: Request):
+    payload = await req.json()
+    query_result = payload.get("queryResult", {})
+    intent = query_result.get("intent", {}).get("displayName", "").casefold()
+    parameters = extract_context_data(query_result)
+    parameters.update(query_result.get("parameters", {}))
+    session_path = payload.get("session", "")
+    session_id = session_path.rsplit("/", 1)[-1]
+    query_text = str(query_result.get("queryText", "")).strip().casefold().rstrip(".!?")
+    
+    #"queryText": "2 soda"
 
-    intent=payload["queryResult"]["intent"]["displayName"]
-    parameters=payload["queryResult"]["parameters"]
-    context_output=payload["queryResult"]["outputContexts"]
+    if not session_id:
+        return JSONResponse(content={
+            "fulfillmentText": "I couldn't identify this conversation. Please start a new order."
+        })
 
-    if intent=="track.order-Context:response":
-        return JSONResponse(content= {
-                    "fulfillmentText": f"received {intent} from the backend code api"
-                }
+    if intent in {"order.new-order", "new.order", "new-order"}:
+        dialogflow_orders[session_id] = {"session_id": session_id, "items": {}}
+        return JSONResponse(content={"fulfillmentText": "What would you like to order?"})
+
+    if intent in {"add.order", "order.add", "order.add-item"} or intent.endswith("add.order"):
+        print(f"{parameters["number"]}")
+        print(f"{query_text}")
+        return JSONResponse(content=await add_order(parameters, session_id))
+
+    if intent in {"remove.order", "order.remove", "order.remove-item"} or intent.endswith("remove.order"):
+        return JSONResponse(content=await remove_order(parameters, session_id))
+
+    if (
+        intent in {"order.complete-order", "complete.order", "order.complete"}
+        or "complete-order" in intent
+        or query_text in {"no", "no thanks", "that's all", "thats all", "finish order"}
+    ):
+        cart = dialogflow_orders.get(session_id)
+        if not cart or not cart["items"]:
+            return JSONResponse(content={"fulfillmentText": "Your order has no items yet."})
+        try:
+            order_ids = create_dialogflow_order(session_id, cart["items"])
+        except ValueError as error:
+            return JSONResponse(content={"fulfillmentText": str(error)})
+        except Exception:
+            logger.exception("Failed to save Dialogflow order for session %s", session_id)
+            return JSONResponse(content={
+                "fulfillmentText": "I couldn't save your order right now. Please try again."
+            })
+
+        ordered_items = ", ".join(
+            f"{quantity} {name}" for name, quantity in cart["items"].items()
         )
+        del dialogflow_orders[session_id]
+        return JSONResponse(content={
+            "fulfillmentText": f"Your order for {ordered_items} has been placed. Order number(s): {', '.join(map(str, order_ids))}."
+        })
+
+    if intent == "track.order-context:response":
+        order_number = parameters.get("number")
+        if not order_number:
+            return JSONResponse(content={
+                "fulfillmentText": "Please provide an order number to track."
+            })
+
+        order = get_order_by_id(int(order_number))
+        if order is None:
+            return JSONResponse(content={
+                "fulfillmentText": f"No order found with number {order_number}."
+            })
+
+        order_unit = order["order_id"]
+        order_status = order["status"]
+        order_time = order["created_at"]
+        display_status = (
+            "onTransit" if order_status == "pending"
+            else "waiting list" if order_status == "failed"
+            else order_status
+        )
+        reply = f"Your order number {order_unit} was placed at {order_time} and its payment status is {display_status}."
+        return JSONResponse(content={"fulfillmentText": reply})
+
+    return JSONResponse(content={
+        "fulfillmentText": "Sorry, I didn't understand that. Would you like to add or remove an item?"
+    })
 
 
+def normalize_item_name(value) -> str:
+    item_name = str(value).strip()
+    aliases = {"soda": "Cold Drinks", "drink": "Cold Drinks", "drinks": "Cold Drinks"}
+    return aliases.get(item_name.casefold(), item_name.title())
 
-# 1. Handle adding an order
+
+def get_items_and_quantities(params: dict, default_quantity: int = 1) -> list[tuple[str, int]]:
+    item_name = next(
+        (params.get(key) for key in ("product", "item", "food", "menu_item") if params.get(key)),
+        None,
+    )
+    quantity_value = next(
+        (params.get(key) for key in ("quantity", "number", "amount") if params.get(key) not in (None, "")),
+        default_quantity,
+    )
+
+    item_names = item_name if isinstance(item_name, list) else [item_name]
+    quantities = quantity_value if isinstance(quantity_value, list) else [quantity_value]
+    if len(quantities) == 1 and len(item_names) > 1:
+        quantities *= len(item_names)
+
+    result = []
+    for raw_name, raw_quantity in zip(item_names, quantities):
+        if isinstance(raw_name, dict):
+            raw_name = raw_name.get("name") or raw_name.get("value")
+        if not raw_name:
+            continue
+        try:
+            quantity = int(float(raw_quantity))
+        except (TypeError, ValueError):
+            continue
+        result.append((normalize_item_name(raw_name), quantity))
+    return result
+
+
 async def add_order(params: dict, session_id: str):
-    print("Adding order...")
-    print("Parameters:", params)
-    print("Session ID:", session_id)
+    items = get_items_and_quantities(params)
+    if not items or any(quantity <= 0 for _, quantity in items):
+        return {"fulfillmentText": "Please tell me the item and a quantity greater than zero."}
 
-    # Extract your parameters
-    product = params.get("product")
-    quantity = params.get("quantity")
-
-    # TODO: Add your order processing/database logic here
-
+    cart = dialogflow_orders.setdefault(session_id, {"session_id": session_id, "items": {}})
+    for product, quantity in items:
+        cart["items"][product] = cart["items"].get(product, 0) + quantity
+    added_items = ", ".join(f"{quantity} {product}" for product, quantity in items)
     return {
-        "fulfillmentText": (
-            f"Your order for {quantity} {product} "
-            "has been received. Would you like anything else?"
-        )
+        "fulfillmentText": f"Added {added_items}. Would you like anything else?",
+        "session_id": session_id,
+        "items": cart["items"],
     }
 
 
-# 2. Handle removing an order
 async def remove_order(params: dict, session_id: str):
-    print("Removing order...")
-    print("Parameters:", params)
-    print("Session ID:", session_id)
+    items = get_items_and_quantities(params)
+    cart = dialogflow_orders.get(session_id)
+    if not items or any(quantity <= 0 for _, quantity in items):
+        return {"fulfillmentText": "Please tell me the item and quantity to remove."}
+    if not cart:
+        return {"fulfillmentText": "Your order has no items yet."}
 
-    # Extract your parameters
-    product = params.get("product")
-    quantity = params.get("quantity")
-
-    # TODO: Add your order removal/database logic here
-
+    missing_items = [product for product, _ in items if product not in cart["items"]]
+    if missing_items:
+        return {"fulfillmentText": f"{', '.join(missing_items)} isn't in your current order."}
+    for product, quantity in items:
+        remaining = cart["items"][product] - quantity
+        if remaining > 0:
+            cart["items"][product] = remaining
+        else:
+            del cart["items"][product]
+    removed_items = ", ".join(f"{quantity} {product}" for product, quantity in items)
     return {
-        "fulfillmentText": (
-            f"I have received your request to remove "
-            f"{quantity} {product} from your order."
-        )
+        "fulfillmentText": f"Removed {removed_items}. Would you like anything else?",
+        "session_id": session_id,
+        "items": cart["items"],
     }
 
 
-# 3. Extract parameters from Dialogflow outputContexts
 def extract_context_data(query_result: dict):
-
-    output_contexts = query_result.get("outputContexts", [])
-
-    for context in output_contexts:
-
+    for context in query_result.get("outputContexts", []):
         params = context.get("parameters", {})
-
         if params:
             return params
-
     return {}
 
 
-# 4. Main Dialogflow webhook endpoint
-""" @api.post("/webhook")
-async def dialogflow_webhook(request: Request):
-
-    body = await request.json()
-
-    query_result = body.get("queryResult", {})
-
-    # Get intent name
-    intent_name = (
-        query_result.get("intent", {}).get("displayName", "")
-    )
-
-    # Get parameters from outputContexts
-    params = extract_context_data(query_result)
-
-    # Get session ID from the webhook request
-    session = body.get("session", "")
-    session_id = session.split("/")[-1] if session else ""
-
-    # Fallback: extract session ID from outputContext name
-    if not session_id:
-        contexts = query_result.get("outputContexts", [])
-
-        if contexts:
-            context_name = contexts[0].get("name", "")
-            parts = context_name.split("/sessions/")
-
-            if len(parts) > 1:
-                session_id = parts[1].split("/")[0]
-
-    # Route to the correct intent handler
-    if intent_name == "add.order":
-        result = await add_order(params, session_id)
-
-    elif intent_name == "remove.order":
-        result = await remove_order(params, session_id)
-
-    else:
-        result = {
-            "fulfillmentText": "Sorry, I don't understand that request."
-        }
-
-    return JSONResponse(content=result)
- """
-
-
-""" 
-get_shortcode() """
 
 #Mpesa api routes
-
 
 @app.post("/stkpush")
 async def stk_push(req: STKPushRequest):

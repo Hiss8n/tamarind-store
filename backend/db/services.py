@@ -17,6 +17,52 @@ def get_order_by_id(order_id: int) -> dict[str, Any] | None:
 		connection.close()
 
 
+def create_dialogflow_order(session_id: str, items: dict[str, int]) -> list[int]:
+	"""Create pending order rows for the items collected in a Dialogflow session."""
+	if not items:
+		raise ValueError("The order has no items.")
+
+	connection = get_connection()
+	cursor = None
+	order_ids = []
+	try:
+		cursor = connection.cursor()
+		for item_name, quantity in items.items():
+			lookup_name = "Cold Drinks" if item_name.strip().casefold() in {"soda", "drink", "drinks"} else item_name.strip()
+			cursor.execute(
+				"SELECT id, name, price FROM products WHERE LOWER(name) = LOWER(%s)",
+				(lookup_name,),
+			)
+			product = cursor.fetchone()
+			if product is None:
+				raise ValueError(f"I couldn't find {item_name} on the menu.")
+
+			cursor.execute(
+				"""
+				INSERT INTO orders (product_id, unit, total_price, status)
+				VALUES (%s, %s, %s, %s)
+				RETURNING order_id
+				""",
+				(
+					product["id"],
+					quantity,
+					product["price"] * quantity,
+					"pending",
+				),
+			)
+			order_ids.append(int(cursor.fetchone()["order_id"]))
+
+		connection.commit()
+		return order_ids
+	except Exception:
+		connection.rollback()
+		raise
+	finally:
+		if cursor is not None:
+			cursor.close()
+		connection.close()
+
+
 def remove_order(order_id: int) -> bool:
 	"""Delete an order by ID and return whether a row was deleted."""
 	connection = get_connection()
