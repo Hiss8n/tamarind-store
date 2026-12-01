@@ -12,6 +12,7 @@ from payment.mpesa import STKPushRequest
 from payment.mpesa import STKQueryRequest
 from payment.mpesa import BASE_URL
 from db.services import create_dialogflow_order, get_order_by_id, update_order_status
+
 import httpx
 
 
@@ -51,83 +52,54 @@ async def read_root():
 
 @app.post("/")
 async def web_hook(req: Request):
+
     payload = await req.json()
-    query_result = payload.get("queryResult", {})
-    intent = query_result.get("intent", {}).get("displayName", "").casefold()
-    parameters = extract_context_data(query_result)
-    parameters.update(query_result.get("parameters", {}))
-    session_path = payload.get("session", "")
-    session_id = session_path.rsplit("/", 1)[-1]
-    query_text = str(query_result.get("queryText", "")).strip().casefold().rstrip(".!?")
-    
-    #"queryText": "2 soda"
+    intent = payload["queryResult"]["intent"]["displayName"]
+    parameters = payload["queryResult"]["parameters"]
+    session_id = payload["queryResult"]["intent"]["name"].split("/")[-1]
 
-    if not session_id:
-        return JSONResponse(content={
-            "fulfillmentText": "I couldn't identify this conversation. Please start a new order."
-        })
-
-    if intent in {"order.new-order", "new.order", "new-order"}:
-        dialogflow_orders[session_id] = {"session_id": session_id, "items": {}}
-        return JSONResponse(content={"fulfillmentText": "What would you like to order?"})
-
-    if intent in {"add.order", "order.add", "order.add-item"} or intent.endswith("add.order"):
-        print(f"{parameters["number"]}")
-        print(f"{query_text}")
-        return JSONResponse(content=await add_order(parameters, session_id))
-
-    if intent in {"remove.order", "order.remove", "order.remove-item"} or intent.endswith("remove.order"):
-        return JSONResponse(content=await remove_order(parameters, session_id))
-
-    if (
-        intent in {"order.complete-order", "complete.order", "order.complete"}
-        or "complete-order" in intent
-        or query_text in {"no", "no thanks", "that's all", "thats all", "finish order"}
-    ):
-        cart = dialogflow_orders.get(session_id)
-        if not cart or not cart["items"]:
-            return JSONResponse(content={"fulfillmentText": "Your order has no items yet."})
+    if intent =="track.order-Context:response":
         try:
-            order_ids = create_dialogflow_order(session_id, cart["items"])
-        except ValueError as error:
-            return JSONResponse(content={"fulfillmentText": str(error)})
-        except Exception:
-            logger.exception("Failed to save Dialogflow order for session %s", session_id)
+            order_id = int(parameters["number"])
+            print(f"number:{order_id}")
+        except (TypeError, ValueError):
             return JSONResponse(content={
-                "fulfillmentText": "I couldn't save your order right now. Please try again."
+                "fulfillmentText": f"Please provide a valid order number {order_id}."
+            })
+       
+
+        my_order = get_order_by_id(order_id)
+        
+
+        if my_order is None:
+            return JSONResponse(content={
+                "fulfillmentText": f"Order {order_id} was not found. Please check the number and try again."
             })
 
-        ordered_items = ", ".join(
-            f"{quantity} {name}" for name, quantity in cart["items"].items()
+        quantity = my_order["unit"]
+        product_name = my_order["product_name"]
+        status = my_order["status"].strip().casefold()
+        order_date = my_order["created_at"]
+        formatted_date = (
+            order_date.isoformat()
+            if hasattr(order_date, "isoformat")
+            else str(order_date)
         )
-        del dialogflow_orders[session_id]
+        status_label = {
+            "paid": "Paid",
+            "failed": "Unpaid (pay on delivery)",
+            "pending": "Pending",
+        }.get(status, my_order["status"])
         return JSONResponse(content={
-            "fulfillmentText": f"Your order for {ordered_items} has been placed. Order number(s): {', '.join(map(str, order_ids))}."
+            "fulfillmentText": (
+                f"Order {order_id}: {quantity} {product_name}. "
+                f"Status: {status_label}. "
+                f"Ordered by {my_order['payer_name']} at {formatted_date}."
+            )
         })
+       
 
-    if intent == "track.order-context:response":
-        order_number = parameters.get("number")
-        if not order_number:
-            return JSONResponse(content={
-                "fulfillmentText": "Please provide an order number to track."
-            })
 
-        order = get_order_by_id(int(order_number))
-        if order is None:
-            return JSONResponse(content={
-                "fulfillmentText": f"No order found with number {order_number}."
-            })
-
-        order_unit = order["order_id"]
-        order_status = order["status"]
-        order_time = order["created_at"]
-        display_status = (
-            "onTransit" if order_status == "pending"
-            else "waiting list" if order_status == "failed"
-            else order_status
-        )
-        reply = f"Your order number {order_unit} was placed at {order_time} and its payment status is {display_status}."
-        return JSONResponse(content={"fulfillmentText": reply})
 
     return JSONResponse(content={
         "fulfillmentText": "Sorry, I didn't understand that. Would you like to add or remove an item?"

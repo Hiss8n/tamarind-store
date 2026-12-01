@@ -9,7 +9,15 @@ def get_order_by_id(order_id: int) -> dict[str, Any] | None:
 	cursor = None
 	try:
 		cursor = connection.cursor()
-		cursor.execute("SELECT * FROM orders WHERE order_id = %s", (order_id,))
+		cursor.execute(
+			"""
+			SELECT orders.*, products.name AS product_name
+			FROM orders
+			JOIN products ON products.id = orders.product_id
+			WHERE orders.order_id = %s
+			""",
+			(order_id,),
+		)
 		return cursor.fetchone()
 	finally:
 		if cursor is not None:
