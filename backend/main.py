@@ -56,7 +56,9 @@ async def web_hook(req: Request):
     payload = await req.json()
     intent = payload["queryResult"]["intent"]["displayName"]
     parameters = payload["queryResult"]["parameters"]
+    item_name=payload["queryResult"]["queryText"]
     session_id = payload["queryResult"]["intent"]["name"].split("/")[-1]
+    print(f"params{parameters}")
 
     if intent =="track.order-Context:response":
         try:
@@ -97,7 +99,35 @@ async def web_hook(req: Request):
                 f"Ordered by {my_order['payer_name']} at {formatted_date}."
             )
         })
-       
+
+    #items={
+        #"session_id":session_id,"name":name,"qty":2
+    #}
+
+    if intent =="order.add":
+        quantity_value = parameters.get("number")
+        if isinstance(quantity_value, list):
+            if len(quantity_value) != 1:
+                return JSONResponse(content={
+                    "fulfillmentText": "Please provide one quantity for the item."
+                })
+            quantity_value = quantity_value[0]
+
+        try:
+            quantity = int(quantity_value)
+        except (TypeError, ValueError):
+            return JSONResponse(content={
+                "fulfillmentText": "Please provide a valid quantity."
+            })
+
+        if quantity <= 0:
+            return JSONResponse(content={
+                "fulfillmentText": "Please provide a quantity greater than zero."
+            })
+
+        return JSONResponse(content={
+            "fulfillmentText": f"Added {quantity} {item_name}. Would you like anything else?"
+        })
 
 
 
